@@ -132,3 +132,71 @@ func TestSnapshotAndOfflineReplay(t *testing.T) {
 		t.Fatalf("result=%#v", result)
 	}
 }
+
+// TestRestartRebuildsFreeIndexAndReusesReleasedSlot drives the service so that
+// a middle slot is released, then restarts from the journal. The rebuilt free
+// index must hand the released slot to a later client (visibility) and must
+// agree with the durable claim set (consistency).
+func TestRestartRebuildsFreeIndexAndReusesReleasedSlot(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1000, 0).UTC()}
+	cfg := testConfig(t.TempDir())
+	s, _, err := Open(cfg, clock, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allocate and activate four distinct clients, filling the low range.
+	assigned := map[string]string{}
+	for i := 0; i < 4; i++ {
+		cid := "c" + string(rune('a'+i))
+		id := "4:" + cid + ":eth0"
+		d := wire.Message{Type: wire.Discover, Family: wire.IPv4, TransactionID: uint32(i + 1), ClientID: cid, BindingID: "eth0"}
+		offer, err := s.Handle(d, wireAddr())
+		if err != nil || offer.Type != wire.Offer {
+			t.Fatalf("discover %s: %#v %v", cid, offer, err)
+		}
+		r := d
+		r.Type = wire.Request
+		r.Requested = offer.Assigned
+		r.OfferToken = offer.OfferToken
+		if ack, err := s.Handle(r, wireAddr()); err != nil || ack.Type != wire.Ack {
+			t.Fatalf("request %s: %#v %v", cid, ack, err)
+		}
+		assigned[id] = offer.Assigned
+	}
+	// Release the second client's address; it must become free again.
+	victim := assigned["4:cb:eth0"]
+	rel := wire.Message{Type: wire.Release, Family: wire.IPv4, TransactionID: 99, ClientID: "cb", BindingID: "eth0", Requested: victim}
+	if ack, err := s.Handle(rel, wireAddr()); err != nil || ack.Type != wire.Ack {
+		t.Fatalf("release: %#v %v", ack, err)
+	}
+	s.Close()
+
+	s2, scan, err := Open(cfg, clock, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if len(scan.Events) == 0 {
+		t.Fatal("journal not replayed")
+	}
+	if _, ok := s2.Pools().Owner("p", victim); ok {
+		t.Fatalf("released address %s still claimed after restart", victim)
+	}
+	// A fresh identity must eventually receive the freed slot as the fair
+	// cursor sweeps the pool.
+	got := ""
+	for i := 0; i < 12 && got == ""; i++ {
+		cid := "fresh" + string(rune('a'+i))
+		d := wire.Message{Type: wire.Discover, Family: wire.IPv4, TransactionID: uint32(200 + i), ClientID: cid, BindingID: "eth0"}
+		offer, err := s2.Handle(d, wireAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offer.Assigned == victim {
+			got = victim
+		}
+	}
+	if got != victim {
+		t.Fatalf("released slot %s was not reused after restart", victim)
+	}
+}

@@ -47,7 +47,7 @@ The destination must not already exist, which prevents an accidental second migr
 ## Production packages
 
 - `internal/wire`: bounded binary codec, identities, relay hops, CRC.
-- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership.
+- `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership, and a persistent free-slot index so allocation skips occupied, reserved, and excluded runs in O(log free runs) instead of O(run length).
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.

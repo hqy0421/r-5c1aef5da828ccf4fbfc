@@ -186,14 +186,15 @@ type Manager struct {
 	pools      map[string]*Pool
 	ordered    []*Pool
 	used       map[string]string
-	cursors    map[string]string
+	free       map[string]*freeIndex
+	cursorOrd  map[string]uint64
 }
 
 func NewManager(cfg Config) (*Manager, error) {
 	if cfg.Generation == 0 {
 		cfg.Generation = 1
 	}
-	m := &Manager{generation: cfg.Generation, pools: map[string]*Pool{}, used: map[string]string{}, cursors: map[string]string{}}
+	m := &Manager{generation: cfg.Generation, pools: map[string]*Pool{}, used: map[string]string{}, free: map[string]*freeIndex{}, cursorOrd: map[string]uint64{}}
 	for _, raw := range cfg.Pools {
 		p, err := compilePool(raw)
 		if err != nil {
@@ -217,7 +218,54 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err := m.validateReservations(); err != nil {
 		return nil, err
 	}
+	if err := m.rebuildFreeIndexes(); err != nil {
+		return nil, err
+	}
 	return m, nil
+}
+
+// rebuildFreeIndexes derives each pool's free-slot index from authoritative
+// state: the configured range, exclusions, reservations, and the used map.
+// Because the index is a pure function of durable state, a restart rebuilds
+// exactly the same free set and candidate order an earlier process observed.
+func (m *Manager) rebuildFreeIndexes() error {
+	free := make(map[string]*freeIndex, len(m.ordered))
+	for _, p := range m.ordered {
+		idx := newFreeIndex(p.slotCapacity())
+		for resource := range p.Excluded {
+			if ord, ok := p.ordinalOf(resource); ok {
+				idx.remove(ord)
+			}
+		}
+		// Every reservation is withheld from general allocation; the owning
+		// identity reaches it through the reservation fast path instead.
+		for _, resource := range p.Reservations {
+			if ord, ok := p.ordinalOf(resource); ok {
+				idx.remove(ord)
+			}
+		}
+		for key := range m.used {
+			poolID, resource, ok := splitClaimKey(key)
+			if !ok || poolID != p.ID {
+				continue
+			}
+			if ord, ok := p.ordinalOf(resource); ok {
+				idx.remove(ord)
+			}
+		}
+		free[p.ID] = idx
+	}
+	m.free = free
+	return nil
+}
+
+func splitClaimKey(key string) (poolID, resource string, ok bool) {
+	for i := 0; i < len(key); i++ {
+		if key[i] == '|' {
+			return key[:i], key[i+1:], true
+		}
+	}
+	return key, "", false
 }
 
 func (m *Manager) validateReservations() error {
@@ -334,40 +382,53 @@ func (m *Manager) Candidate(poolID, identity, requested string) (string, error) 
 			}
 		}
 	}
-	if p.Family == IPv4 {
-		return m.nextAddressLocked(p, identity)
+	if p.Family == IPv4 || p.Family == IPv6Prefix {
+		return m.nextFreeLocked(p, identity)
 	}
-	return m.nextPrefixLocked(p, identity)
+	return "", fmt.Errorf("pools: pool %s has unknown family %q", p.ID, p.Family)
 }
 
-func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
-	start := p.Start
-	if cursor := m.cursors[p.ID]; cursor != "" {
-		if a, err := netip.ParseAddr(cursor); err == nil && a.Compare(p.Start) >= 0 && a.Compare(p.End) <= 0 {
-			start = a.Next()
-		}
+// nextFreeLocked allocates the first generally-assignable slot at or above the
+// fair cursor for the pool, wrapping once to the start of the range. The free
+// index jumps directly to the next free interval, so the cost is independent of
+// the length of any contiguous occupied run.
+func (m *Manager) nextFreeLocked(p *Pool, identity string) (string, error) {
+	idx := m.free[p.ID]
+	if idx == nil {
+		return "", fmt.Errorf("pools: pool %s has no free index", p.ID)
 	}
-	if !start.IsValid() || start.Compare(p.End) > 0 {
-		start = p.Start
+	start := m.cursorOrd[p.ID]
+	if start >= idx.capacity {
+		start = 0
 	}
-	current := start
-	for {
-		resource := current.String()
-		_, excluded := p.Excluded[resource]
-		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
-			m.cursors[p.ID] = resource
-			return resource, nil
-		}
-		current = current.Next()
-		if !current.IsValid() || current.Compare(p.End) > 0 {
-			current = p.Start
-		}
-		if current == start {
-			break
+	if ord, ok := idx.nextFrom(start); ok {
+		return m.claimOrdinalLocked(p, idx, identity, ord)
+	}
+	if start > 0 {
+		if ord, ok := idx.nextFrom(0); ok {
+			return m.claimOrdinalLocked(p, idx, identity, ord)
 		}
 	}
 	return "", fmt.Errorf("pools: pool %s is exhausted", p.ID)
+}
+
+func (m *Manager) claimOrdinalLocked(p *Pool, idx *freeIndex, identity string, ord uint64) (string, error) {
+	resource, ok := p.resourceAt(ord)
+	if !ok {
+		return "", fmt.Errorf("pools: pool %s ordinal %d is not addressable", p.ID, ord)
+	}
+	// The index withholds excluded, reserved and used slots, so a hit is
+	// assignable. Keep the guard as a defensive consistency check: if the
+	// index and used map ever disagree, repair and retry rather than hand out
+	// a slot that is actually occupied.
+	if _, used := m.used[p.ID+"|"+resource]; used || !p.generalAllocatable(resource) {
+		idx.remove(ord)
+		return m.nextFreeLocked(p, identity)
+	}
+	// Advance the fair cursor just past the issued slot so the next caller
+	// starts higher in the range, spreading allocations across the pool.
+	m.cursorOrd[p.ID] = ord + 1
+	return resource, nil
 }
 
 func prefixStep(bits int) uint8 { return uint8(128 - bits) }
@@ -386,31 +447,6 @@ func addPrefix(addr netip.Addr, bits int) netip.Addr {
 	return netip.AddrFrom16(b)
 }
 
-func (m *Manager) nextPrefixLocked(p *Pool, identity string) (string, error) {
-	start := netip.PrefixFrom(p.Subnet.Addr(), p.DelegatedBits).Masked().Addr()
-	current := start
-	if cursor := m.cursors[p.ID]; cursor != "" {
-		if prefix, err := netip.ParsePrefix(cursor); err == nil {
-			current = addPrefix(prefix.Addr(), p.DelegatedBits)
-		}
-	}
-	limit := uint64(1) << min(20, p.DelegatedBits-p.Subnet.Bits())
-	for i := uint64(0); i < limit && p.Subnet.Contains(current); i++ {
-		resource := netip.PrefixFrom(current, p.DelegatedBits).String()
-		_, excluded := p.Excluded[resource]
-		_, used := m.used[p.ID+"|"+resource]
-		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
-			m.cursors[p.ID] = resource
-			return resource, nil
-		}
-		current = addPrefix(current, p.DelegatedBits)
-		if !p.Subnet.Contains(current) {
-			current = start
-		}
-	}
-	return "", fmt.Errorf("pools: pool %s is exhausted or exceeds bounded scan", p.ID)
-}
-
 func (m *Manager) Claim(poolID, resource, leaseID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -427,6 +463,11 @@ func (m *Manager) Claim(poolID, resource, leaseID string) error {
 		return fmt.Errorf("pools: resource %s already belongs to %s", resource, owner)
 	}
 	m.used[key] = leaseID
+	if idx := m.free[poolID]; idx != nil {
+		if ord, ok := p.ordinalOf(resource); ok {
+			idx.remove(ord)
+		}
+	}
 	return nil
 }
 
@@ -442,6 +483,16 @@ func (m *Manager) Release(poolID, resource, leaseID string) error {
 		return fmt.Errorf("pools: resource %s belongs to %s, not %s", resource, owner, leaseID)
 	}
 	delete(m.used, key)
+	// A released slot becomes visible again only if it is genuinely general:
+	// exclusions stay withheld and reserved slots remain exclusive to their
+	// identity's reservation fast path.
+	if p := m.pools[poolID]; p != nil && p.generalAllocatable(resource) {
+		if idx := m.free[poolID]; idx != nil {
+			if ord, ok := p.ordinalOf(resource); ok {
+				idx.add(ord)
+			}
+		}
+	}
 	return nil
 }
 
@@ -474,8 +525,12 @@ func (m *Manager) Snapshot() Snapshot {
 	for k, v := range m.used {
 		s.Used[k] = v
 	}
-	for k, v := range m.cursors {
-		s.Cursors[k] = v
+	for poolID, ord := range m.cursorOrd {
+		if p := m.pools[poolID]; p != nil {
+			if resource, ok := p.resourceAt(ord); ok {
+				s.Cursors[poolID] = resource
+			}
+		}
 	}
 	return s
 }
@@ -499,15 +554,26 @@ func (m *Manager) Restore(s Snapshot) error {
 			return fmt.Errorf("pools: snapshot resource %s: %w", parts[1], err)
 		}
 	}
+	cursors := map[string]uint64{}
+	for poolID, raw := range s.Cursors {
+		p, ok := m.pools[poolID]
+		if !ok {
+			return fmt.Errorf("pools: snapshot cursor references unknown pool %s", poolID)
+		}
+		ord, ok := p.ordinalOf(raw)
+		if !ok {
+			return fmt.Errorf("pools: snapshot cursor %q is outside pool %s", raw, poolID)
+		}
+		cursors[poolID] = ord
+	}
 	m.used = map[string]string{}
-	m.cursors = map[string]string{}
 	for k, v := range s.Used {
 		m.used[k] = v
 	}
-	for k, v := range s.Cursors {
-		m.cursors[k] = v
-	}
-	return nil
+	m.cursorOrd = cursors
+	// Rebuild the derived free index from the restored authoritative state so
+	// a restored manager yields the same candidate order as the source.
+	return m.rebuildFreeIndexes()
 }
 
 func (m *Manager) Capacity(poolID string) (used int, known bool) {
